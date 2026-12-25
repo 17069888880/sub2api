@@ -1039,7 +1039,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 
 	// Surface the real upstream error to the client.
 	upErr := openAIImagesUpstreamErrorFromHTTP(resp.StatusCode, resp.Header, body)
-	redactUncensoredImageError(modelForCooldown, upErr)
+	redactCustomImageError(c, upErr)
 	writeOpenAIImagesUpstreamErrorResponse(c, upErr)
 	return nil, upErr
 }
