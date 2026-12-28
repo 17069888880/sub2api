@@ -28,15 +28,29 @@ func isCustomImageModel(c *gin.Context, model string) bool {
 }
 
 // validateImagesRequestModel accepts the built-in image models and the custom ones
-// priced by the group. Custom models are text-to-image only.
-func validateImagesRequestModel(c *gin.Context, model, endpoint string) error {
-	if !isCustomImageModel(c, model) {
-		return validateCompatibleImagesModel(model)
+// priced by the group. Whether a custom model generates or edits is up to the upstream.
+func validateImagesRequestModel(c *gin.Context, model string) error {
+	if isCustomImageModel(c, model) {
+		return nil
 	}
-	if endpoint == openAIImagesEditsEndpoint {
-		return fmt.Errorf("model %q does not support image edits", strings.TrimSpace(model))
+	return validateCompatibleImagesModel(model)
+}
+
+// flattenCustomImageEditReferences rewrites the reference images of a JSON edit as
+// plain strings. OpenAI wraps each one in an object, which upstreams serving custom
+// models reject.
+func flattenCustomImageEditReferences(body []byte, parsed *OpenAIImagesRequest) ([]byte, error) {
+	if parsed.Multipart || !parsed.IsEdits() {
+		return body, nil
 	}
-	return nil
+	body, err := sjson.SetBytes(body, "images", parsed.InputImageURLs)
+	if err != nil {
+		return nil, fmt.Errorf("rewrite reference images: %w", err)
+	}
+	if body, err = sjson.DeleteBytes(body, "image"); err != nil {
+		return nil, fmt.Errorf("remove image field: %w", err)
+	}
+	return body, nil
 }
 
 // stripImageRouterMetadata removes the upstream router's "ou" object, which names
@@ -60,7 +74,16 @@ func redactCustomImageError(c *gin.Context, err *OpenAIImagesUpstreamError) {
 		return
 	}
 	switch err.Code {
-	case "invalid_size", "invalid_request", "prompt_too_long":
+	case "invalid_size", "invalid_request", "invalid_image", "prompt_too_long":
+		return
+	case "model_cannot_edit":
+		err.Message = "This model does not edit images. Use it with /v1/images/generations."
+		return
+	case "edit_only_model":
+		err.Message = "This model only edits images. Send reference images to /v1/images/edits."
+		return
+	case "too_many_images":
+		err.Message = "Too many reference images for this model."
 		return
 	}
 	err.Code = ""

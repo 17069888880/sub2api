@@ -267,7 +267,7 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 			req.Model = model
 		}
 	}
-	if err := validateImagesRequestModel(c, req.Model, req.Endpoint); err != nil {
+	if err := validateImagesRequestModel(c, req.Model); err != nil {
 		return nil, err
 	}
 	req.SizeTier = normalizeOpenAIImageSizeTier(req.Size)
@@ -779,14 +779,14 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	if mapped := strings.TrimSpace(channelMappedModel); mapped != "" {
 		requestModel = mapped
 	}
-	if err := validateImagesRequestModel(c, requestModel, parsed.Endpoint); err != nil {
+	if err := validateImagesRequestModel(c, requestModel); err != nil {
 		return nil, err
 	}
 	upstreamModel := account.GetMappedModel(requestModel)
 	// A custom model is billed under its public name, so its upstream name is free-form.
 	customModel := isCustomImageModel(c, requestModel)
 	if !customModel {
-		if err := validateImagesRequestModel(c, upstreamModel, parsed.Endpoint); err != nil {
+		if err := validateImagesRequestModel(c, upstreamModel); err != nil {
 			return nil, err
 		}
 		customModel = isCustomImageModel(c, upstreamModel)
@@ -804,6 +804,11 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	forwardBody, forwardContentType, err := rewriteOpenAIImagesModel(body, parsed.ContentType, upstreamModel)
 	if err != nil {
 		return nil, err
+	}
+	if customModel {
+		if forwardBody, err = flattenCustomImageEditReferences(forwardBody, parsed); err != nil {
+			return nil, err
+		}
 	}
 	// 生图是长耗时、上游侧已产生实际成本的操作：客户端中途断开不应连带取消上游请求。
 	// detachStreamUpstreamContext 在非流式时原样返回请求 context，于是客户端一断开

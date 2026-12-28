@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -113,11 +114,94 @@ func TestImagesRejectModelsWithoutPerImagePrice(t *testing.T) {
 	require.ErrorContains(t, err, "images endpoint requires an image model")
 }
 
-func TestCustomImageModelsRejectEdits(t *testing.T) {
-	body := []byte(`{"model":"z-image-turbo","prompt":"draw","images":[{"image_url":"https://source.example/a.png"}]}`)
+func forwardCustomImageEdit(t *testing.T, contentType string, body []byte, status int, response string) (*httptest.ResponseRecorder, *httpUpstreamRecorder, *OpenAIForwardResult, error) {
+	t.Helper()
+	c, rec := customImageContext(openAIImagesEditsEndpoint, body, customImageTestGroup())
+	c.Request.Header.Set("Content-Type", contentType)
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(response)),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+	require.NoError(t, err)
+	require.Equal(t, OpenAIImagesCapabilityAPIKey, parsed.RequiredCapability)
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"api_key": "image-key", "base_url": "https://compatible.example/v1", "pool_mode": true,
+		"model_mapping": map[string]any{"z-image-turbo": "vendor/z-edit"},
+	}}
+	result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
+	return rec, upstream, result, err
+}
+
+const customImageEditResponse = `{"data":[{"b64_json":"aW1hZ2U="}],"ou":{"provider":"provider-a"}}`
+
+func TestCustomImageModelsForwardJSONEdits(t *testing.T) {
+	for name, refs := range map[string]string{
+		"openai objects": `"images":[{"image_url":"https://source.example/a.png"},{"image_url":"data:image/png;base64,AA=="}]`,
+		"strings":        `"images":["https://source.example/a.png","data:image/png;base64,AA=="]`,
+		"image array":    `"image":["https://source.example/a.png","data:image/png;base64,AA=="]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"model":"z-image-turbo","prompt":"snow","size":"1024x1024",` + refs + `}`)
+			rec, upstream, result, err := forwardCustomImageEdit(t, "application/json", body, http.StatusOK, customImageEditResponse)
+			require.NoError(t, err)
+			require.Equal(t, 1, result.ImageCount)
+			require.Equal(t, "z-image-turbo", result.Model, "billing must use the priced public name")
+			require.Equal(t, "https://compatible.example/v1/images/edits", upstream.lastReq.URL.String())
+			require.JSONEq(t, `{"model":"vendor/z-edit","prompt":"snow","size":"1024x1024","images":["https://source.example/a.png","data:image/png;base64,AA=="]}`, string(upstream.lastBody))
+			require.NotContains(t, rec.Body.String(), "provider-a")
+		})
+	}
+}
+
+func TestCustomImageModelsForwardMultipartEdits(t *testing.T) {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	require.NoError(t, writer.WriteField("model", "z-image-turbo"))
+	require.NoError(t, writer.WriteField("prompt", "snow"))
+	for _, name := range []string{"a.png", "b.png"} {
+		part, err := writer.CreateFormFile("image[]", name)
+		require.NoError(t, err)
+		_, err = part.Write([]byte("bytes-of-" + name))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	_, upstream, result, err := forwardCustomImageEdit(t, writer.FormDataContentType(), buf.Bytes(), http.StatusOK, customImageEditResponse)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.ImageCount)
+	r := httptest.NewRequest(http.MethodPost, openAIImagesEditsEndpoint, bytes.NewReader(upstream.lastBody))
+	r.Header.Set("Content-Type", upstream.lastReq.Header.Get("Content-Type"))
+	require.NoError(t, r.ParseMultipartForm(1<<20))
+	require.Equal(t, "vendor/z-edit", r.FormValue("model"))
+	require.Equal(t, "snow", r.FormValue("prompt"))
+	require.Len(t, r.MultipartForm.File["image[]"], 2)
+}
+
+func TestImageEditsRejectUnpricedModels(t *testing.T) {
+	body := []byte(`{"model":"unpriced-image","prompt":"draw","images":["https://source.example/a.png"]}`)
 	c, _ := customImageContext(openAIImagesEditsEndpoint, body, customImageTestGroup())
 	_, err := (&OpenAIGatewayService{}).ParseOpenAIImagesRequest(c, body)
-	require.ErrorContains(t, err, "does not support image edits")
+	require.ErrorContains(t, err, "images endpoint requires an image model")
+}
+
+func TestCustomImageModelsExplainWrongEndpoint(t *testing.T) {
+	body := []byte(`{"model":"z-image-turbo","prompt":"draw","images":["https://source.example/a.png"]}`)
+	for code, want := range map[string]string{
+		"model_cannot_edit": "/v1/images/generations",
+		"edit_only_model":   "/v1/images/edits",
+		"too_many_images":   "Too many reference images",
+	} {
+		t.Run(code, func(t *testing.T) {
+			rec, _, _, err := forwardCustomImageEdit(t, "application/json", body, http.StatusBadRequest,
+				fmt.Sprintf(`{"error":{"message":"vendor/z-edit cannot, try vendor/other","type":"invalid_request_error","code":%q}}`, code))
+			require.Error(t, err)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Contains(t, rec.Body.String(), want)
+			require.NotContains(t, rec.Body.String(), "vendor/")
+		})
+	}
 }
 
 func TestCustomImageModelsHideProviderErrors(t *testing.T) {
